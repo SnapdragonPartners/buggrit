@@ -195,12 +195,17 @@ func readFile(path, result string, isErr bool) toolloop.ToolCallEvent {
 }
 
 // The documented turn metrics compute what they say on the round trip's
-// run, copied so its group has two runs and a spread: a.go is changed,
-// d.go changed and deferred, and b.go named in the opening; a.go is read
-// on turn 1, b.go on turn 2 after a failed read on turn 1, and d.go on
-// turn 2 through get_diff alone (front load ⅓); two reads that returned
-// lines, of two files, 2,000 and 50 lines long; four calls of 100 input
-// tokens.
+// run: a.go is changed, d.go changed and deferred, and b.go named in the
+// opening; a.go is read on turn 1, b.go on turn 2 after a failed read on
+// turn 1, and d.go on turn 2 through get_diff alone (front load ⅓); two
+// reads that returned lines, of two files, 2,000 and 50 lines long; four
+// calls of 100 input tokens.
+//
+// A copy without b.go's successful read makes the group two runs that
+// differ: the copy's front load is ½ (b.go's only read failed), so the
+// sample sd is 0.12 (a population sd would be 0.08); and its one read is
+// 2,000 lines, so lines_per_read is 1513, the mean of each run's mean
+// (1025 and 2000), not 1350, the mean over the group's three reads.
 func checkTurnMetrics(t *testing.T, db *sql.DB, runID string) {
 	t.Helper()
 	const copyID = "0d9e8f7a-6b5c-4d3e-8f21-0a1b2c3d4e5f"
@@ -214,6 +219,10 @@ func checkTurnMetrics(t *testing.T, db *sql.DB, runID string) {
 		if _, err := db.Exec(q, runID, copyID); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if _, err := db.Exec(`DELETE FROM buggrit.event
+	    WHERE run_id = $1 AND kind = 'tool' AND payload->'parameters'->>'path' = ' ./b.go'`, copyID); err != nil {
+		t.Fatal(err)
 	}
 	var query string
 	for _, q := range docQueries(t, strings.NewReplacer()) {
@@ -250,8 +259,8 @@ func checkTurnMetrics(t *testing.T, db *sql.DB, runID string) {
 		t.Fatal(err)
 	}
 	want := map[string]string{
-		"runs": "2", "front_load": "0.33", "front_load_sd": "0.00", "reads_per_file": "1.00",
-		"lines_per_read": "1025", "turns": "4.0", "ctx_per_turn": "100",
+		"runs": "2", "front_load": "0.42", "front_load_sd": "0.12", "reads_per_file": "1.00",
+		"lines_per_read": "1513", "turns": "4.0", "ctx_per_turn": "100",
 	}
 	if len(got) != 1 {
 		t.Fatalf("turn metrics: %d rows, want 1: %v", len(got), got)
