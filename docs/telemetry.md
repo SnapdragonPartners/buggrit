@@ -277,7 +277,9 @@ ORDER BY r.repo, find_model, effort, prompt, tools, commit, r.label, "group";
 -- lines_per_read cover read_file calls that returned lines, measured from
 -- the result's "(lines a-b of n)" header and its truncation note (the
 -- pass clock's footer follows it). ctx_per_turn is a find call's mean
--- InputTokens: the context each turn carries. runs counts the runs in
+-- InputTokens: the context each turn carries. Each metric is computed
+-- per run and then averaged over the group's runs, each run weighing the
+-- same however many calls or reads it made. runs counts the runs in
 -- which the finder made a call; a run with nothing to measure for a
 -- metric (no named file read, or no read_file that returned lines) is
 -- left out of that metric's average and sd. Paths are trimmed and lose a
