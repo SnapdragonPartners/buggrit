@@ -60,7 +60,8 @@ const (
 type SharedState struct {
 	// The breaker is closed while openUntil is zero. probing is set while
 	// one call tries the bucket after the cooldown; openedAt, openFor,
-	// opened, failures and lastErr are what it did, for Problems.
+	// opened, failures, leaseFailures and lastErr are what it did, for
+	// Problems.
 	openUntil time.Time
 	openedAt  time.Time
 	now       func() time.Time
@@ -73,8 +74,11 @@ type SharedState struct {
 	leases    int
 	streak    int
 	failures  int
-	opened    int
-	probing   bool
+	// leaseFailures are the failures after a lease was granted, reconciling
+	// tokens or releasing it; those calls held the shared slot.
+	leaseFailures int
+	opened        int
+	probing       bool
 	// done is set when a bucket can't admit a call (max_wait ran out, or
 	// the call can never fit): the run uses only its own limit from then on.
 	done bool
@@ -102,7 +106,17 @@ func (s *SharedState) breakerProblem() string {
 	}
 	failed := fmt.Sprintf("the shared rate limit failed %d %s (last: %s)", s.failures, plural(s.failures, "time", "times"), s.lastErr)
 	if s.opened == 0 {
-		return failed + "; each call it failed went ahead on the run's own limit"
+		// Only a failed acquire sends its call ahead on the run's own limit;
+		// a call whose lease failed later held the shared slot.
+		switch acquire := s.failures - s.leaseFailures; {
+		case s.leaseFailures == 0:
+			return failed + "; each call it failed went ahead on the run's own limit"
+		case acquire == 0:
+			return failed + "; each failure was reconciling tokens or releasing a granted lease, so those calls held the shared limit"
+		default:
+			return fmt.Sprintf("%s; %d acquiring a lease, whose %s went ahead on the run's own limit, and %d reconciling tokens or releasing a granted lease",
+				failed, acquire, plural(acquire, "call", "calls"), s.leaseFailures)
+		}
 	}
 	off := s.openFor
 	end := "it was using the shared limit again by the end"
@@ -196,6 +210,19 @@ func (s *SharedState) abandoned(probe bool) {
 func (s *SharedState) failed(probe bool, bucketName string, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.failedLocked(probe, bucketName, err)
+}
+
+// leaseFailed is a backend failure after the lease was granted, reconciling
+// tokens or releasing it. It counts as failed's does.
+func (s *SharedState) leaseFailed(bucketName string, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.leaseFailures++
+	s.failedLocked(false, bucketName, err)
+}
+
+func (s *SharedState) failedLocked(probe bool, bucketName string, err error) {
 	s.failures++
 	s.lastErr = fmt.Sprintf("%q: %v", bucketName, err)
 	now := s.now()
@@ -363,5 +390,5 @@ func (r *sharedReservation) fail(err error) {
 		return
 	}
 	r.failed = true
-	r.limiter.state.failed(false, r.limiter.bucket, err)
+	r.limiter.state.leaseFailed(r.limiter.bucket, err)
 }

@@ -566,11 +566,61 @@ func TestSharedLeaseBackendFailure(t *testing.T) {
 			b := &fakeBucket{lease: tc.lease}
 			c, _ := breakerClients(t, b, 0)
 			calls(t, c, 1)
-			oneProblem(t, c, "failed 1 time", tc.want, "each call it failed")
+			oneProblem(t, c, "failed 1 time", tc.want, "each failure was reconciling tokens or releasing a granted lease, so those calls held the shared limit")
 			// Every acquire succeeds and closes the streak, so the breaker
 			// never opens: the run keeps using the bucket.
 			calls(t, c, breakerThreshold)
 			asked(t, b, breakerThreshold+1)
 		})
+	}
+}
+
+// A warning over both kinds of failure says which calls went ahead on the
+// run's own limit: only the ones whose acquire failed.
+func TestSharedMixedFailures(t *testing.T) {
+	b := &fakeBucket{lease: &fakeLease{releaseErr: errors.New("release: timeout")}}
+	c, _ := breakerClients(t, b, 0)
+	calls(t, c, 1)
+	b.err = errors.New("connection refused")
+	calls(t, c, 1)
+	asked(t, b, 2)
+	oneProblem(t, c, "failed 2 times", "1 acquiring a lease, whose call went ahead on the run's own limit, and 1 reconciling tokens or releasing a granted lease")
+}
+
+// A trial that fails after another call's lease closed the breaker (that
+// call was admitted before the breaker opened, and granted while the trial
+// was out) counts as the first failure of a new streak, and the next
+// opening starts again from breakerCooldown.
+func TestSharedTrialFailsAfterBreakerClosed(t *testing.T) {
+	clk := &fakeClock{t: time.Date(2026, 11, 23, 21, 0, 0, 0, time.UTC)}
+	s := &SharedState{now: clk.now}
+	fail := errors.New("connection refused")
+	if use, _ := s.admit(); !use {
+		t.Fatal("slow call not admitted")
+	}
+	for range breakerThreshold {
+		s.failed(false, "luna", fail)
+	}
+	clk.advance(breakerCooldown)
+	if use, probe := s.admit(); !use || !probe {
+		t.Fatalf("admit = %v, %v; want the trial", use, probe)
+	}
+	s.succeeded(false) // the slow call's lease, granted while the trial is out
+	s.failed(true, "luna", fail)
+	if use, probe := s.admit(); !use || probe {
+		t.Fatalf("admit = %v, %v; want a closed breaker", use, probe)
+	}
+	for range breakerThreshold - 2 {
+		s.failed(false, "luna", fail)
+	}
+	if !s.openUntil.IsZero() {
+		t.Fatal("breaker opened before a full streak")
+	}
+	s.failed(false, "luna", fail)
+	if want := clk.now().Add(breakerCooldown); !s.openUntil.Equal(want) {
+		t.Errorf("open until %v, want %v", s.openUntil, want)
+	}
+	if p := s.Problems(); len(p) != 1 || !strings.Contains(p[0], "failed 6 times") || !strings.Contains(p[0], "its own limit 2 times") {
+		t.Errorf("problems = %q", p)
 	}
 }

@@ -1207,8 +1207,10 @@ ADR-0025).
   the database is expected, and taking a run off the shared limit for the
   rest of its pass would let it exceed the limit the other runs keep.
 - **The warning says what happened** (§6): one line summing up the
-  backend's failures and how long the run was off the shared limit, the
-  reason a bucket was given up, and any lease lost while a call held it
+  backend's failures and how long the run was off the shared limit (or,
+  when the breaker never opened, which failed calls went ahead on the run's
+  own limit: those whose acquire failed, not those whose lease failed
+  later), the reason a bucket was given up, and any lease lost while a call held it
   (its renewal failed, so the limit may have been exceeded once). A lost
   lease doesn't stop the run using the bucket.
 - **Queueing shows.** The job summary says how long the run waited for
