@@ -187,6 +187,24 @@ func TestTelemetryRoundTrip(t *testing.T) {
 // passClock.timed).
 const clockFooter = "\n\n[time: 3 min of 30 min used; submit by 22 min]"
 
+// copyRun copies a run and its events under a new ID, without the tool
+// events that match drop (a SQL condition on the event's payload).
+func copyRun(t *testing.T, db *sql.DB, from, to, drop string) {
+	t.Helper()
+	for _, q := range []string{
+		`INSERT INTO buggrit.run (id, started_at, ended_at, repo, pr, head_sha, dry_run, label, meta, outcome, events_emitted, events_written, complete)
+		 SELECT $2, started_at, ended_at, repo, pr, head_sha, dry_run, label, meta, outcome, events_emitted, events_written, complete
+		 FROM buggrit.run WHERE id = $1`,
+		`INSERT INTO buggrit.event (run_id, seq, at, kind, session, call, payload)
+		 SELECT $2, seq, at, kind, session, call, payload FROM buggrit.event
+		 WHERE run_id = $1 AND NOT (kind = 'tool' AND ` + drop + `)`,
+	} {
+		if _, err := db.Exec(q, from, to); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func readFile(path, result string, isErr bool) toolloop.ToolCallEvent {
 	return toolloop.ToolCallEvent{
 		Call:   llms.ToolCall{ID: "r", Name: "read_file", Parameters: json.RawMessage(`{"path": "` + path + `"}`)},
@@ -206,24 +224,14 @@ func readFile(path, result string, isErr bool) toolloop.ToolCallEvent {
 // sample sd is 0.12 (a population sd would be 0.08); and its one read is
 // 2,000 lines, so lines_per_read is 1513, the mean of each run's mean
 // (1025 and 2000), not 1350, the mean over the group's three reads.
+//
+// A third copy, with no read or get_diff at all, has nothing to measure
+// for front_load, reads_per_file and lines_per_read: runs counts it, and
+// those metrics leave it out rather than count it as 0.
 func checkTurnMetrics(t *testing.T, db *sql.DB, runID string) {
 	t.Helper()
-	const copyID = "0d9e8f7a-6b5c-4d3e-8f21-0a1b2c3d4e5f"
-	for _, q := range []string{
-		`INSERT INTO buggrit.run (id, started_at, ended_at, repo, pr, head_sha, dry_run, label, meta, outcome, events_emitted, events_written, complete)
-		 SELECT $2, started_at, ended_at, repo, pr, head_sha, dry_run, label, meta, outcome, events_emitted, events_written, complete
-		 FROM buggrit.run WHERE id = $1`,
-		`INSERT INTO buggrit.event (run_id, seq, at, kind, session, call, payload)
-		 SELECT $2, seq, at, kind, session, call, payload FROM buggrit.event WHERE run_id = $1`,
-	} {
-		if _, err := db.Exec(q, runID, copyID); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := db.Exec(`DELETE FROM buggrit.event
-	    WHERE run_id = $1 AND kind = 'tool' AND payload->'parameters'->>'path' = ' ./b.go'`, copyID); err != nil {
-		t.Fatal(err)
-	}
+	copyRun(t, db, runID, "0d9e8f7a-6b5c-4d3e-8f21-0a1b2c3d4e5f", `payload->'parameters'->>'path' = ' ./b.go'`)
+	copyRun(t, db, runID, "1e2f3a4b-5c6d-4e7f-8a9b-0c1d2e3f4a5b", `payload->>'name' IN ('read_file', 'get_diff')`)
 	var query string
 	for _, q := range docQueries(t, strings.NewReplacer()) {
 		if strings.Contains(q, "front_load") {
@@ -259,7 +267,7 @@ func checkTurnMetrics(t *testing.T, db *sql.DB, runID string) {
 		t.Fatal(err)
 	}
 	want := map[string]string{
-		"runs": "2", "front_load": "0.42", "front_load_sd": "0.12", "reads_per_file": "1.00",
+		"runs": "3", "front_load": "0.42", "front_load_sd": "0.12", "reads_per_file": "1.00",
 		"lines_per_read": "1513", "turns": "4.0", "ctx_per_turn": "100",
 	}
 	if len(got) != 1 {
