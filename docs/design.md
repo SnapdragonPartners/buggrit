@@ -1200,8 +1200,9 @@ ADR-0025).
   that works the run uses the bucket again. A failed trial doubles the
   wait, up to eight minutes. A lease granted is the backend working, so it
   ends the streak; a failure reconciling tokens or releasing a granted
-  lease goes in the warning and into the streak, but the next granted lease
-  clears it, so those failures alone never open the breaker. (The bucket
+  lease goes in the warning but not into the streak, since the breaker
+  decides whether to ask for a lease and that call got one, so those
+  failures never open the breaker, however many land together. (The bucket
   takes back an unreleased lease when it expires.) The breaker covers every
   stage, since every bucket lives in the one backend. One dropped round trip on the internet path from a runner to
   the database is expected, and taking a run off the shared limit for the

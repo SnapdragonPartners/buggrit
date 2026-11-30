@@ -202,29 +202,14 @@ func (s *SharedState) abandoned(probe bool) {
 	s.probing = false
 }
 
-// failed is a backend failure, while acquiring or after. A failed trial
+// failed is a backend failure while acquiring a lease. A failed trial
 // reopens the breaker for twice as long; a closed breaker opens after
 // breakerThreshold failures in a row. A failure while the breaker is
-// already open (a lease granted before it opened, failing on release) only
-// counts.
+// already open (a call admitted before it opened) only counts.
 func (s *SharedState) failed(probe bool, bucketName string, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.failedLocked(probe, bucketName, err)
-}
-
-// leaseFailed is a backend failure after the lease was granted, reconciling
-// tokens or releasing it. It counts as failed's does.
-func (s *SharedState) leaseFailed(bucketName string, err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.leaseFailures++
-	s.failedLocked(false, bucketName, err)
-}
-
-func (s *SharedState) failedLocked(probe bool, bucketName string, err error) {
-	s.failures++
-	s.lastErr = fmt.Sprintf("%q: %v", bucketName, err)
+	s.count(bucketName, err)
 	now := s.now()
 	open := !s.openUntil.IsZero()
 	if probe {
@@ -247,6 +232,23 @@ func (s *SharedState) failedLocked(probe bool, bucketName string, err error) {
 			s.openUntil = now.Add(s.cooldown)
 		}
 	}
+}
+
+// leaseFailed is a backend failure after the lease was granted, reconciling
+// tokens or releasing it. It goes in the warning but not into the streak:
+// the breaker decides whether calls ask for a lease, and these calls got
+// one. However many leases fail together, they never open the breaker.
+func (s *SharedState) leaseFailed(bucketName string, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.leaseFailures++
+	s.count(bucketName, err)
+}
+
+// count records a backend failure for Problems.
+func (s *SharedState) count(bucketName string, err error) {
+	s.failures++
+	s.lastErr = fmt.Sprintf("%q: %v", bucketName, err)
 }
 
 // giveUp switches the run to its own limit for good, because a bucket
@@ -356,9 +358,8 @@ type sharedReservation struct {
 }
 
 // Commit implements ratelimit.Reservation. The middleware discards its
-// error, so a backend failure is counted and reported here. It joins
-// the streak, but the next granted lease ends that, so it can't open the
-// breaker alone.
+// error, so a backend failure is counted and reported here. It stays out
+// of the breaker's streak: the call got its lease.
 //
 //nolint:gocritic // hugeParam: the signature is fixed by ratelimit.Reservation
 func (r *sharedReservation) Commit(ctx context.Context, usage llms.Usage) error {

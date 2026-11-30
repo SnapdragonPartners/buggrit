@@ -550,9 +550,8 @@ func reservation() ratelimit.ReservationRequest {
 
 // A backend failure after the lease was granted, while reconciling tokens
 // or releasing, is counted and reported, although the middleware discards
-// the error. A call whose commit and release both fail counts once. The
-// next granted lease ends the streak, so these alone never open the
-// breaker.
+// the error. A call whose commit and release both fail counts once. They
+// stay out of the streak, so they never open the breaker.
 func TestSharedLeaseBackendFailure(t *testing.T) {
 	for name, tc := range map[string]struct {
 		lease *fakeLease
@@ -567,8 +566,7 @@ func TestSharedLeaseBackendFailure(t *testing.T) {
 			c, _ := breakerClients(t, b, 0)
 			calls(t, c, 1)
 			oneProblem(t, c, "failed 1 time", tc.want, "each failure was reconciling tokens or releasing a granted lease, so those calls held the shared limit")
-			// Every acquire succeeds and closes the streak, so the breaker
-			// never opens: the run keeps using the bucket.
+			// The breaker never opens: the run keeps using the bucket.
 			calls(t, c, breakerThreshold)
 			asked(t, b, breakerThreshold+1)
 		})
@@ -621,6 +619,40 @@ func TestSharedTrialFailsAfterBreakerClosed(t *testing.T) {
 		t.Errorf("open until %v, want %v", s.openUntil, want)
 	}
 	if p := s.Problems(); len(p) != 1 || !strings.Contains(p[0], "failed 6 times") || !strings.Contains(p[0], "its own limit 2 times") {
+		t.Errorf("problems = %q", p)
+	}
+}
+
+// Leases that fail together, with no acquire between them, still don't
+// open the breaker: they stay out of the streak.
+func TestSharedConcurrentLeaseFailures(t *testing.T) {
+	ctx := context.Background()
+	clk := &fakeClock{t: time.Date(2026, 11, 23, 21, 0, 0, 0, time.UTC)}
+	state := &SharedState{now: clk.now}
+	local, err := ratelimit.NewInMemoryLimiter(ratelimit.Config{MaxConcurrency: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &fakeBucket{lease: &fakeLease{releaseErr: errors.New("release: timeout")}}
+	l := newSharedLimiter(local, b, SharedStage{Bucket: "luna"}, state)
+	var held []ratelimit.Reservation
+	for range breakerThreshold + 1 {
+		r, err := l.Reserve(ctx, reservation())
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, r)
+	}
+	for _, r := range held {
+		_ = r.Release(ctx)
+	}
+	if state.opened != 0 || !state.openUntil.IsZero() {
+		t.Fatalf("breaker opened: opened=%d, open until %v", state.opened, state.openUntil)
+	}
+	if use, probe := state.admit(); !use || probe {
+		t.Errorf("admit = %v, %v; want the bucket asked", use, probe)
+	}
+	if p := state.Problems(); len(p) != 1 || !strings.Contains(p[0], "failed 4 times") || !strings.Contains(p[0], "each failure was reconciling tokens or releasing a granted lease") {
 		t.Errorf("problems = %q", p)
 	}
 }
