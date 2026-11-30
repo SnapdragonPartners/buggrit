@@ -273,11 +273,11 @@ ORDER BY r.repo, find_model, effort, prompt, tools, commit, r.label, "group";
 -- changed files), the share it first reads on turn 1. The opening names
 -- the changed files, shown or deferred, and any file whose path appears in
 -- its text; a named file never read isn't counted. front_load_sd is the
--- sample sd, empty for a group of one run. reads_per_file and
--- lines_per_read cover read_file calls that returned lines, measured from
--- the result's "(lines a-b of n)" header and its truncation note (the
--- pass clock's footer follows it). ctx_per_turn is a find call's mean
--- InputTokens: the context each turn carries. Each metric is computed
+-- sample sd, empty unless two of the group's runs measure front_load.
+-- reads_per_file and lines_per_read cover read_file calls that returned
+-- lines, measured from the result's "(lines a-b of n)" header and its
+-- truncation note (the pass clock's footer follows it). ctx_per_turn is a
+-- find call's mean InputTokens: the context each turn carries. Each metric is computed
 -- per run and then averaged over the group's runs, each run weighing the
 -- same however many calls or reads it made. runs counts the runs in
 -- which the finder made a call; a run with nothing to measure for a
