@@ -66,9 +66,16 @@ func TestTelemetryRoundTrip(t *testing.T) {
 	w := telemetry.NewWriter(sink, run, telemetry.WriterOptions{FlushEvery: time.Millisecond, RetryAfter: time.Millisecond, MaxBatch: 3})
 	rec := telemetry.NewRecorder(w.Emit)
 	rec.Emit(telemetry.KindPass, map[string]string{"mode": "full"})
+	// The first call carries 100 input tokens and the rest 300, so the
+	// turn metrics' mean differs from the first, smallest or largest call's.
+	var called int
 	fake := &testllm.FakeChatClient{Func: func(context.Context, llms.ChatRequest) (llms.ChatResponse, error) {
+		called++
 		resp := testllm.TextResponse("ok")
-		resp.Usage = llms.Usage{InputTokens: 100, OutputTokens: 10}
+		resp.Usage = llms.Usage{InputTokens: 300, OutputTokens: 10}
+		if called == 1 {
+			resp.Usage.InputTokens = 100
+		}
 		return resp, nil
 	}}
 	s := rec.Session("find")
@@ -94,8 +101,9 @@ func TestTelemetryRoundTrip(t *testing.T) {
 		// (lines 10-2009, 2,000 lines), a get_diff listing (no path; it
 		// isn't a read) and a failed read of b.go, which doesn't count; then
 		// b.go, spelled " ./b.go" (50 lines, one of which quotes a
-		// truncation note), a failed read of c.go, and the deferred d.go,
-		// read only through get_diff, on turn 2.
+		// truncation note), a.go again (lines 2010-2100, 91 lines), a failed
+		// read of c.go, and the deferred d.go, read only through get_diff,
+		// on turn 2.
 		switch i {
 		case 0:
 			s.Tool(readFile("a.go", "a.go (lines 10-2100 of 3000)\n    10| x\n[truncated at line 2009; call read_file with start_line=2010 to continue]\n", false))
@@ -106,6 +114,7 @@ func TestTelemetryRoundTrip(t *testing.T) {
 			s.Tool(readFile("b.go", "b.go has 50 lines; start_line 60 is past the end", true))
 		case 1:
 			s.Tool(readFile(" ./b.go", "b.go (lines 1-50 of 50)\n     1| [truncated at line 2009; call read_file with start_line=2010 to continue]\n", false))
+			s.Tool(readFile("a.go", "a.go (lines 2010-2100 of 3000)\n  2010| x\n", false))
 			s.Tool(readFile("c.go", "read c.go: no such file or directory", true))
 			s.Tool(toolloop.ToolCallEvent{
 				Call:   llms.ToolCall{ID: "d", Name: "get_diff", Parameters: json.RawMessage(`{"path": "d.go"}`)},
@@ -215,15 +224,18 @@ func readFile(path, result string, isErr bool) toolloop.ToolCallEvent {
 // The documented turn metrics compute what they say on the round trip's
 // run: a.go is changed, d.go changed and deferred, and b.go named in the
 // opening; a.go is read on turn 1, b.go on turn 2 after a failed read on
-// turn 1, and d.go on turn 2 through get_diff alone (front load ⅓); two
-// reads that returned lines, of two files, 2,000 and 50 lines long; four
-// calls of 100 input tokens.
+// turn 1, and d.go on turn 2 through get_diff alone (front load ⅓); three
+// reads that returned lines, of two files (1.5 reads per file), 2,000, 50
+// and 91 lines long; four calls of 100, 300, 300 and 300 input tokens, so
+// ctx_per_turn is 250, not the first, smallest, largest or summed call.
 //
 // A copy without b.go's successful read makes the group two runs that
 // differ: the copy's front load is ½ (b.go's only read failed), so the
-// sample sd is 0.12 (a population sd would be 0.08); and its one read is
-// 2,000 lines, so lines_per_read is 1513, the mean of each run's mean
-// (1025 and 2000), not 1350, the mean over the group's three reads.
+// sample sd is 0.12 (a population sd would be 0.08); it reads a.go twice,
+// 2.0 reads per file, so reads_per_file is 1.75 (it would be 1.00 counted
+// per read rather than per distinct file); and its reads are 2,000 and 91
+// lines, so lines_per_read is 880, the mean of each run's mean (713.67 and
+// 1045.5), not 846, the mean over the group's five reads.
 //
 // A third copy, with no read or get_diff at all, has nothing to measure
 // for front_load, reads_per_file and lines_per_read: runs counts it, and
@@ -267,8 +279,8 @@ func checkTurnMetrics(t *testing.T, db *sql.DB, runID string) {
 		t.Fatal(err)
 	}
 	want := map[string]string{
-		"runs": "3", "front_load": "0.42", "front_load_sd": "0.12", "reads_per_file": "1.00",
-		"lines_per_read": "1513", "turns": "4.0", "ctx_per_turn": "100",
+		"runs": "3", "front_load": "0.42", "front_load_sd": "0.12", "reads_per_file": "1.75",
+		"lines_per_read": "880", "turns": "4.0", "ctx_per_turn": "250",
 	}
 	if len(got) != 1 {
 		t.Fatalf("turn metrics: %d rows, want 1: %v", len(got), got)
