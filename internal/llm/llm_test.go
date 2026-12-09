@@ -291,8 +291,13 @@ func TestReasoningEffortSetsRequests(t *testing.T) {
 }
 
 // Retry's waits add up to about five minutes, so a call rides out a provider
-// outage that long (design §9).
+// outage that long (design §9). This pins the constants to the schedule
+// they're meant to give, computed the way maestro-llms' retry middleware
+// backs off; the tests below run that middleware with shorter waits.
 func TestRetryWindow(t *testing.T) {
+	if defaults().retry != Retry() {
+		t.Errorf("New's default retry policy is %+v, want Retry()", defaults().retry)
+	}
 	r := Retry()
 	var total time.Duration
 	delay := r.InitialDelay
@@ -346,9 +351,9 @@ func TestRetryOutlastsAnOutage(t *testing.T) {
 	}
 }
 
-// The breaker opens only after more failures in a row than the stage's
-// calls can make while retrying: with two calls allowed in flight, a call
-// that used up its retries doesn't stop the next one's.
+// The breaker's threshold covers the retry windows of the calls running at
+// once: with two allowed, one call using its whole window doesn't open it,
+// so the other call still gets all of its attempts.
 func TestCircuitAllowsEveryRetry(t *testing.T) {
 	cfg := parse(t, `{"version": 1, "limits": {"max_concurrency": 2},
 	  "models": {"default": {"provider": "ollama", "model": "m"}}}`)

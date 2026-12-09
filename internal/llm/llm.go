@@ -80,12 +80,19 @@ func Retry() middleware.RetryConfig {
 	}
 }
 
-// circuit is a stage's circuit breaker. It opens only after more failures in
-// a row than all the run's calls on the stage can make while retrying, so it
-// never cuts a call's retry window short: an open breaker's error isn't
-// retried.
+// circuit is a stage's circuit breaker. Its threshold is the failures the
+// calls running at once (at most max_concurrency) make in their retry
+// windows, so it never opens while one of them is still retrying: an open
+// breaker's error isn't retried, and would cut a window short. Only a call
+// that has used its whole window opens it, and then later calls fail fast
+// until it lets a trial through, which is the breaker's job.
 func circuit(retry middleware.RetryConfig, maxConcurrency int) middleware.CircuitConfig {
 	return middleware.CircuitConfig{FailureThreshold: retry.MaxAttempts * max(maxConcurrency, 1)}
+}
+
+// defaults are New's options before any Option applies.
+func defaults() options {
+	return options{getenv: os.Getenv, newBase: newProviderClient, retry: Retry()}
 }
 
 // Option customizes New.
@@ -125,7 +132,7 @@ func WithReasoningObserver(obs ReasoningObserver) Option {
 // the run's limiter, and the stages that share a rate limit across runs use
 // it too (WithShared).
 func New(cfg *config.Config, opts ...Option) (*Clients, error) {
-	o := options{getenv: os.Getenv, newBase: newProviderClient, retry: Retry()}
+	o := defaults()
 	for _, opt := range opts {
 		opt(&o)
 	}
