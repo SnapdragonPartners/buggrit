@@ -1152,6 +1152,19 @@ too. Retry, timeout and circuit-breaker policy for model calls come from
 the `maestro-llms` recommended chain. The shared limit's own breaker,
 below, is buggrit's, and guards only the bucket's backend.
 
+**A call rides out a provider outage of about five minutes.** A model call
+that fails with a retryable error (a 5xx, a timeout, a 429) gets five
+attempts, with waits of 20s, 40s, 80s and 160s between them, give or take
+10% jitter. Gateway outages of a minute or so happen, and losing a pass to
+one costs a whole rerun, so waiting is the cheaper way to converge (§7).
+The wait holds no slot: retry wraps the rate limit in the chain, so other
+calls and other runs keep their turns. Each stage's breaker opens only after
+more failures in a row than the run's calls on the stage can make while
+retrying (five per call that `max_concurrency` allows), since an open
+breaker's error isn't retried and would cut a call's window short. The pass
+deadline still ends a wait, and an outage that outlasts the window or spans
+the deadline leaves the pass incomplete, as before.
+
 ### Shared rate limit
 
 Each run's `max_concurrency` bounds only that run, but every repository's

@@ -289,3 +289,82 @@ func TestReasoningEffortSetsRequests(t *testing.T) {
 		t.Errorf("reports = %v, want %v", log.seen, want)
 	}
 }
+
+// Retry's waits add up to about five minutes, so a call rides out a provider
+// outage that long (design §9).
+func TestRetryWindow(t *testing.T) {
+	r := Retry()
+	var total time.Duration
+	delay := r.InitialDelay
+	for range r.MaxAttempts - 1 {
+		total += delay
+		delay = min(time.Duration(float64(delay)*r.BackoffFactor), r.MaxDelay)
+	}
+	if total != 5*time.Minute {
+		t.Errorf("the waits add up to %s, want 5m", total)
+	}
+}
+
+// fastRetry is Retry's shape with millisecond waits.
+func fastRetry() Option {
+	r := Retry()
+	r.InitialDelay, r.MaxDelay, r.Jitter = time.Millisecond, 8*time.Millisecond, 0
+	return WithRetry(r)
+}
+
+// failing is a model that fails its first n calls with a 500.
+func failing(n int32, calls *atomic.Int32) func(*config.Model, string) (llms.ChatClient, error) {
+	return func(m *config.Model, _ string) (llms.ChatClient, error) {
+		return &testllm.FakeChatClient{
+			ModelRef: llms.ModelRef{Provider: llms.ProviderID(m.Provider), Name: m.Model},
+			Func: func(context.Context, llms.ChatRequest) (llms.ChatResponse, error) {
+				if calls.Add(1) <= n {
+					return llms.ChatResponse{}, &llms.ProviderError{Kind: llms.ErrorKindUnavailable, StatusCode: 500, Message: "Internal Server Error"}
+				}
+				return testllm.TextResponse("ok"), nil
+			},
+		}, nil
+	}
+}
+
+// A call that fails four times in a row still succeeds on its fifth
+// attempt; one that fails five times returns the error.
+func TestRetryOutlastsAnOutage(t *testing.T) {
+	cfg := parse(t, `{"version": 1, "limits": {"max_concurrency": 1},
+	  "models": {"default": {"provider": "ollama", "model": "m"}}}`)
+	req := llms.ChatRequest{Messages: []llms.Message{llms.UserText("hi")}, MaxTokens: 16}
+	for n, wantErr := range map[int32]bool{4: false, 5: true} {
+		var calls atomic.Int32
+		clients, err := New(cfg, WithBase(failing(n, &calls)), fastRetry())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = clients.Find.Complete(context.Background(), req)
+		if (err != nil) != wantErr || calls.Load() != 5 {
+			t.Errorf("%d failures: err %v after %d attempts", n, err, calls.Load())
+		}
+	}
+}
+
+// The breaker opens only after more failures in a row than the stage's
+// calls can make while retrying: with two calls allowed in flight, a call
+// that used up its retries doesn't stop the next one's.
+func TestCircuitAllowsEveryRetry(t *testing.T) {
+	cfg := parse(t, `{"version": 1, "limits": {"max_concurrency": 2},
+	  "models": {"default": {"provider": "ollama", "model": "m"}}}`)
+	var calls atomic.Int32
+	clients, err := New(cfg, WithBase(failing(5, &calls)), fastRetry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := llms.ChatRequest{Messages: []llms.Message{llms.UserText("hi")}, MaxTokens: 16}
+	if _, err := clients.Find.Complete(context.Background(), req); err == nil {
+		t.Fatal("the first call succeeded")
+	}
+	if _, err := clients.Find.Complete(context.Background(), req); err != nil {
+		t.Errorf("the second call: %v", err)
+	}
+	if c := circuit(Retry(), 2); c.FailureThreshold != 10 {
+		t.Errorf("threshold = %d, want 10", c.FailureThreshold)
+	}
+}

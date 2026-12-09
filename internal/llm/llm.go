@@ -62,6 +62,30 @@ type options struct {
 	observer  middleware.Observer
 	reasoning ReasoningObserver
 	shared    *Shared
+	retry     middleware.RetryConfig
+}
+
+// Retry is the model calls' retry policy (design §9): five attempts, spaced
+// so a call rides out a provider outage of about five minutes. The waits
+// between attempts are 20s, 40s, 80s and 160s, give or take the jitter. A
+// call waiting to retry holds no slot of the run's limit or the shared one,
+// since retry wraps the rate limit in the chain.
+func Retry() middleware.RetryConfig {
+	return middleware.RetryConfig{
+		MaxAttempts:   5,
+		InitialDelay:  20 * time.Second,
+		MaxDelay:      160 * time.Second,
+		BackoffFactor: 2,
+		Jitter:        0.1,
+	}
+}
+
+// circuit is a stage's circuit breaker. It opens only after more failures in
+// a row than all the run's calls on the stage can make while retrying, so it
+// never cuts a call's retry window short: an open breaker's error isn't
+// retried.
+func circuit(retry middleware.RetryConfig, maxConcurrency int) middleware.CircuitConfig {
+	return middleware.CircuitConfig{FailureThreshold: retry.MaxAttempts * max(maxConcurrency, 1)}
 }
 
 // Option customizes New.
@@ -75,6 +99,9 @@ func WithBase(f func(m *config.Model, apiKey string) (llms.ChatClient, error)) O
 
 // WithGetenv replaces os.Getenv for reading API keys.
 func WithGetenv(f func(string) string) Option { return func(o *options) { o.getenv = f } }
+
+// WithRetry replaces Retry's policy, so a test needn't wait minutes.
+func WithRetry(r middleware.RetryConfig) Option { return func(o *options) { o.retry = r } }
 
 // WithObserver adds maestro-llms' metrics middleware, reporting one event per
 // provider attempt.
@@ -98,7 +125,7 @@ func WithReasoningObserver(obs ReasoningObserver) Option {
 // the run's limiter, and the stages that share a rate limit across runs use
 // it too (WithShared).
 func New(cfg *config.Config, opts ...Option) (*Clients, error) {
-	o := options{getenv: os.Getenv, newBase: newProviderClient}
+	o := options{getenv: os.Getenv, newBase: newProviderClient, retry: Retry()}
 	for _, opt := range opts {
 		opt(&o)
 	}
@@ -108,6 +135,7 @@ func New(cfg *config.Config, opts ...Option) (*Clients, error) {
 		return nil, fmt.Errorf("limiter: %w", err)
 	}
 	out := &Clients{Limiter: lim}
+	retry := o.retry
 	if o.shared != nil && len(o.shared.Stages) > 0 {
 		out.Shared = &SharedState{now: time.Now}
 	}
@@ -131,6 +159,8 @@ func New(cfg *config.Config, opts ...Option) (*Clients, error) {
 		c := forStage(middleware.RecommendedChat(base, middleware.RecommendedConfig{
 			Limiter:  stageLim,
 			Observer: o.observer,
+			Retry:    &retry,
+			Circuit:  circuit(retry, cfg.Limits.MaxConcurrency),
 			Timeout:  m.RequestTimeout.Std(),
 		}), s, &m, o.reasoning)
 		switch s {
