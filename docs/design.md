@@ -1148,9 +1148,26 @@ turns leave more of the budget for reasoning.
 **Concurrency.** Every model call goes through a `Limiter` seam in
 `internal/llm`: a semaphore of `max_concurrency` for the run, and for a
 stage that shares a rate limit across runs (below), a lease on its bucket
-too. Retry, timeout and circuit-breaker policy for model calls come from
-the `maestro-llms` recommended chain. The shared limit's own breaker,
-below, is buggrit's, and guards only the bucket's backend.
+too. Retry, the per-attempt timeout and a circuit breaker wrap each
+stage's model calls in the `maestro-llms` recommended chain; buggrit sets
+the retry policy and the breaker's threshold (below), and `request_timeout`
+bounds each attempt (§4). The shared limit's own breaker, further below, is
+buggrit's, and guards only the bucket's backend.
+
+**A call rides out a provider outage of about five minutes.** A model call
+that fails with a retryable error (a 5xx, a timeout, a 429) gets five
+attempts, with waits of 20s, 40s, 80s and 160s between them, give or take
+10% jitter. Gateway outages of a minute or so happen, and losing a pass to
+one costs a whole rerun, so waiting is the cheaper way to converge (§7).
+The wait holds no slot: retry wraps the rate limit in the chain, so other
+calls and other runs keep their turns. Each stage has its own client and
+breaker, and makes one call at a time, so its breaker opens after five
+failures in a row, one call's attempts: it never opens while a call is still
+retrying (an open breaker's error isn't retried, and would cut the window
+short), and a call that used its whole window opens it, so the stage's later
+calls fail fast until it lets a trial through. The pass
+deadline still ends a wait, and an outage that outlasts the window or spans
+the deadline leaves the pass incomplete, as before.
 
 ### Shared rate limit
 
