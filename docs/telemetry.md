@@ -284,7 +284,8 @@ ORDER BY r.repo, find_model, effort, prompt, tools, commit, r.label, "group";
 -- metric (no named file read, or no read_file that returned lines) is
 -- left out of that metric's average and sd. Paths are trimmed and lose a
 -- leading "./", as get_diff does; other spellings ("x/../a.go") aren't
--- cleaned.
+-- cleaned. As in the comparison query, the find columns only label a
+-- group, and group tells apart groups that label alike.
 WITH r AS (
     SELECT id, repo, label,
            jsonb_build_object('models', meta->'models', 'mph', meta->'mph',
@@ -338,7 +339,9 @@ WITH r AS (
 )
 SELECT r.repo, left(md5(r.identity::text), 8) AS "group",
        r.identity->'models'->'find'->>'model' AS find_model,
+       r.identity->'models'->'find'->>'reasoning_effort' AS effort,
        left(r.identity->'mph'->'stages'->'find'->>'prompt_hash', 15) AS prompt,
+       left(r.identity->'mph'->'stages'->'find'->>'tools_hash', 15) AS tools,
        left(r.identity->'mph'->>'commit', 7) AS commit, r.label,
        count(*) AS runs,
        round(avg(p.front_load), 2) AS front_load,
@@ -350,7 +353,7 @@ SELECT r.repo, left(md5(r.identity::text), 8) AS "group",
 FROM r JOIN per_run p ON p.id = r.id
 WHERE p.turns > 0
 GROUP BY r.repo, r.identity, r.label
-ORDER BY r.repo, find_model, prompt, commit, r.label, "group";
+ORDER BY r.repo, find_model, effort, prompt, tools, commit, r.label, "group";
 ```
 
 ```sql
