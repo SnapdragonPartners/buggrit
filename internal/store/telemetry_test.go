@@ -210,7 +210,9 @@ func TestTelemetryRoundTrip(t *testing.T) {
 const clockFooter = "\n\n[time: 3 min of 30 min used; submit by 22 min]"
 
 // copyRun copies a run and its events under a new ID, without the tool
-// events that match drop (a SQL condition on the event's payload).
+// events that match drop (a SQL condition on the event's payload). The
+// copy's event counts are its own rows, so a complete copy still wrote
+// everything it emitted.
 func copyRun(t *testing.T, db *sql.DB, from, to, drop string) {
 	t.Helper()
 	for _, q := range []string{
@@ -224,6 +226,10 @@ func copyRun(t *testing.T, db *sql.DB, from, to, drop string) {
 		if _, err := db.Exec(q, from, to); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if _, err := db.Exec(`UPDATE buggrit.run SET events_emitted = n, events_written = n
+		FROM (SELECT count(*) AS n FROM buggrit.event WHERE run_id = $1) c WHERE id = $1`, to); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -294,7 +300,11 @@ func checkTurnMetrics(t *testing.T, db *sql.DB, runID string) {
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
+	// The labels come from the fixture run's identity, which the copies
+	// share, so a dropped or mis-derived label shows here.
 	want := map[string]string{
+		"repo": "acme/widgets", "find_model": "glm-5.3", "effort": "medium", "prompt": "sha256:aa",
+		"tools": "sha256:bb", "commit": "0123456", "label": "packing-a",
 		"runs": "3", "front_load": "0.42", "front_load_sd": "0.12", "reads_per_file": "1.75",
 		"lines_per_read": "880", "turns": "4.0", "ctx_per_turn": "250",
 	}
@@ -305,6 +315,9 @@ func checkTurnMetrics(t *testing.T, db *sql.DB, runID string) {
 		if got[0][k] != v {
 			t.Errorf("turn metrics: %s = %q, want %q", k, got[0][k], v)
 		}
+	}
+	if g := got[0]["group"]; len(g) != 8 {
+		t.Errorf("turn metrics: group = %q, want 8 hex digits", g)
 	}
 }
 
