@@ -271,8 +271,10 @@ ORDER BY r.repo, find_model, effort, prompt, tools, commit, r.label, "group";
 -- opening message names that the finder reads at some point (read_file or
 -- get_diff calls that succeeded; get_diff without a path only lists the
 -- changed files), the share it first reads on turn 1. The opening names
--- the changed files, shown or deferred, and any file whose path appears in
--- its text; a named file never read isn't counted. front_load_sd is the
+-- the files its diff shows and any file whose whole path its text carries
+-- ("sub/a.go" doesn't name "a.go"): the changed-file and deferred lists
+-- can be cut short, so a path counts only if the text shows it. A named
+-- file never read isn't counted. front_load_sd is the
 -- sample sd, empty unless two of the group's runs measure front_load.
 -- reads_per_file and lines_per_read cover read_file calls that returned
 -- lines, measured from the result's "(lines a-b of n)" header and its
@@ -319,23 +321,30 @@ WITH r AS (
     FROM buggrit.event, jsonb_array_elements(payload->'diff') AS f
     WHERE run_id IN (SELECT id FROM r) AND kind = 'opening' AND session = 'find'
     UNION
-    SELECT run_id, d
-    FROM buggrit.event, jsonb_array_elements_text(coalesce(payload->'deferred', '[]')) AS d
-    WHERE run_id IN (SELECT id FROM r) AND kind = 'opening' AND session = 'find'
-    UNION
-    SELECT reads.run_id, reads.path FROM reads JOIN opening USING (run_id) WHERE strpos(opening.text, reads.path) > 0
-), per_run AS (
-    SELECT r.id,
-           (SELECT count(*) FILTER (WHERE min_call = 1)::numeric / nullif(count(*), 0)
-            FROM (SELECT min(reads.call) AS min_call FROM named JOIN reads USING (run_id, path)
-                  WHERE named.run_id = r.id GROUP BY named.path) n) AS front_load,
-           (SELECT count(*)::numeric / nullif(count(DISTINCT path), 0) FROM reads
-            WHERE run_id = r.id AND lines IS NOT NULL) AS reads_per_file,
-           (SELECT avg(lines) FROM reads WHERE run_id = r.id) AS lines_per_read,
-           (SELECT count(*) FROM buggrit.event WHERE run_id = r.id AND kind = 'call' AND session = 'find') AS turns,
-           (SELECT avg((payload->'response'->'usage'->>'InputTokens')::int) FROM buggrit.event
-            WHERE run_id = r.id AND kind = 'call' AND session = 'find') AS ctx_per_turn
-    FROM r
+    -- A whole path: no path character before it, and none after it but a
+    -- sentence's closing ".".
+    SELECT reads.run_id, reads.path FROM reads JOIN opening USING (run_id)
+    WHERE strpos(opening.text, reads.path) > 0
+      AND opening.text ~ ('(?<![[:alnum:]_./-])' || regexp_replace(reads.path, '([^[:alnum:]_/-])', '\\\1', 'g')
+                          || '(?![[:alnum:]_/-]|\.[[:alnum:]_])')
+), front AS (
+    SELECT run_id, count(*) FILTER (WHERE first_read = 1)::numeric / count(*) AS front_load
+    FROM (SELECT run_id, min(reads.call) AS first_read FROM named JOIN reads USING (run_id, path)
+          GROUP BY run_id, path) n
+    GROUP BY run_id
+), read_stats AS (
+    SELECT run_id,
+           count(*) FILTER (WHERE lines IS NOT NULL)::numeric
+               / nullif(count(DISTINCT path) FILTER (WHERE lines IS NOT NULL), 0) AS reads_per_file,
+           avg(lines) AS lines_per_read
+    FROM reads
+    GROUP BY run_id
+), calls AS (
+    SELECT run_id, count(*) AS turns,
+           avg((payload->'response'->'usage'->>'InputTokens')::int) AS ctx_per_turn
+    FROM buggrit.event
+    WHERE run_id IN (SELECT id FROM r) AND kind = 'call' AND session = 'find'
+    GROUP BY run_id
 )
 SELECT r.repo, left(md5(r.identity::text), 8) AS "group",
        r.identity->'models'->'find'->>'model' AS find_model,
@@ -344,14 +353,16 @@ SELECT r.repo, left(md5(r.identity::text), 8) AS "group",
        left(r.identity->'mph'->'stages'->'find'->>'tools_hash', 15) AS tools,
        left(r.identity->'mph'->>'commit', 7) AS commit, r.label,
        count(*) AS runs,
-       round(avg(p.front_load), 2) AS front_load,
-       round(stddev_samp(p.front_load), 2) AS front_load_sd,
-       round(avg(p.reads_per_file), 2) AS reads_per_file,
-       round(avg(p.lines_per_read)) AS lines_per_read,
-       round(avg(p.turns), 1) AS turns,
-       round(avg(p.ctx_per_turn)) AS ctx_per_turn
-FROM r JOIN per_run p ON p.id = r.id
-WHERE p.turns > 0
+       round(avg(f.front_load), 2) AS front_load,
+       round(stddev_samp(f.front_load), 2) AS front_load_sd,
+       round(avg(rs.reads_per_file), 2) AS reads_per_file,
+       round(avg(rs.lines_per_read)) AS lines_per_read,
+       round(avg(c.turns), 1) AS turns,
+       round(avg(c.ctx_per_turn)) AS ctx_per_turn
+FROM r
+JOIN calls c ON c.run_id = r.id
+LEFT JOIN front f ON f.run_id = r.id
+LEFT JOIN read_stats rs ON rs.run_id = r.id
 GROUP BY r.repo, r.identity, r.label
 ORDER BY r.repo, find_model, effort, prompt, tools, commit, r.label, "group";
 ```

@@ -79,12 +79,19 @@ func TestTelemetryRoundTrip(t *testing.T) {
 		return resp, nil
 	}}
 	s := rec.Session("find")
-	s.Emit(telemetry.KindOpening, map[string]any{"diff": []map[string]any{{"path": "a.go", "bytes": 10}}, "deferred": []string{"d.go"}})
+	s.Emit(telemetry.KindOpening, map[string]any{"diff": []map[string]any{{"path": "a.go", "bytes": 10}}, "deferred": []string{"d.go", "g.go"}})
 	// Through maestro-llms' middleware, so each call's attempt is recorded.
 	client := s.Chat(middleware.RecommendedChat(fake, middleware.RecommendedConfig{Observer: attempts{rec}}))
 	var msgs []llms.Message
 	for i := range 4 {
-		msgs = append(msgs, llms.UserText("b.go"+strings.Repeat("x", i)+"\x00")) // the opening names b.go
+		text := "b.go" + strings.Repeat("x", i) + "\x00"
+		if i == 0 {
+			// The opening names b.go and d.go, and sub/e.go but not e.go;
+			// the deferred list it recorded also holds g.go, cut from its
+			// text.
+			text = "b.go, then sub/e.go and d.go.\n" + text
+		}
+		msgs = append(msgs, llms.UserText(text))
 		if i == 3 {
 			msgs = append(msgs[:2], llms.UserText("nudge")) // cut back, then append
 		}
@@ -103,7 +110,7 @@ func TestTelemetryRoundTrip(t *testing.T) {
 		// b.go, spelled " ./b.go" (50 lines, one of which quotes a
 		// truncation note), a.go again (lines 2010-2100, 91 lines), a failed
 		// read of c.go, and the deferred d.go, read only through get_diff,
-		// on turn 2.
+		// on turn 2, as are e.go and g.go, which the opening doesn't name.
 		switch i {
 		case 0:
 			s.Tool(readFile("a.go", "a.go (lines 10-2100 of 3000)\n    10| x\n[truncated at line 2009; call read_file with start_line=2010 to continue]\n", false))
@@ -120,6 +127,12 @@ func TestTelemetryRoundTrip(t *testing.T) {
 				Call:   llms.ToolCall{ID: "d", Name: "get_diff", Parameters: json.RawMessage(`{"path": "d.go"}`)},
 				Result: toolloop.ToolResult{Content: "=== d.go\n@@ -1 +1 @@" + clockFooter},
 			})
+			for _, path := range []string{"e.go", "g.go"} {
+				s.Tool(toolloop.ToolCallEvent{
+					Call:   llms.ToolCall{ID: path, Name: "get_diff", Parameters: json.RawMessage(`{"path": "` + path + `"}`)},
+					Result: toolloop.ToolResult{Content: "=== " + path + "\n@@ -1 +1 @@" + clockFooter},
+				})
+			}
 		}
 	}
 	// A clean pass, and a verifier whose opening showed no diff: the
@@ -224,7 +237,10 @@ func readFile(path, result string, isErr bool) toolloop.ToolCallEvent {
 // The documented turn metrics compute what they say on the round trip's
 // run: a.go is changed, d.go changed and deferred, and b.go named in the
 // opening; a.go is read on turn 1, b.go on turn 2 after a failed read on
-// turn 1, and d.go on turn 2 through get_diff alone (front load ⅓); three
+// turn 1, and d.go on turn 2 through get_diff alone (front load ⅓). e.go
+// and g.go, also read on turn 2, aren't named: the opening's text has
+// sub/e.go, not e.go, and g.go is in the recorded deferred list but cut
+// from the text (counting either would give ⅕ or ¼); three
 // reads that returned lines, of two files (1.5 reads per file), 2,000, 50
 // and 91 lines long; four calls of 100, 300, 300 and 300 input tokens, so
 // ctx_per_turn is 250, not the first, smallest, largest or summed call.
