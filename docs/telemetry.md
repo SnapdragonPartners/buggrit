@@ -266,6 +266,112 @@ ORDER BY r.repo, find_model, effort, prompt, tools, commit, r.label, "group";
 ```
 
 ```sql
+-- The finder's turn metrics by identity group, over live runs, for
+-- changes that aim to cut turns (#72). front_load: of the files the
+-- opening message names that the finder reads at some point (read_file or
+-- get_diff calls that succeeded; get_diff without a path only lists the
+-- changed files), the share it first reads on turn 1. The opening names
+-- the files its diff shows and any file whose whole path its text carries
+-- ("sub/a.go" doesn't name "a.go"): the changed-file and deferred lists
+-- can be cut short, so a path counts only if the text shows it. The
+-- match is textual, so it approximates what the opening carried: a space
+-- counts as a boundary, so "docs/release notes.md" names "notes.md". A
+-- named file never read isn't counted. front_load_sd is the
+-- sample sd, empty unless two of the group's runs measure front_load.
+-- reads_per_file and lines_per_read cover read_file calls that returned
+-- lines, measured from the result's "(lines a-b of n)" header and its
+-- truncation note (the pass clock's footer follows it). ctx_per_turn is a
+-- find call's mean InputTokens, over the calls that returned a usage: the
+-- context each turn carries. Each metric is computed
+-- per run and then averaged over the group's runs, each run weighing the
+-- same however many calls or reads it made. runs counts the runs in
+-- which the finder made a call; a run with nothing to measure for a
+-- metric (no named file read, no read_file that returned lines, or for
+-- ctx_per_turn no call that returned a usage, as a failed call doesn't) is
+-- left out of that metric's average and sd. Paths are trimmed and lose a
+-- leading "./", as get_diff does; other spellings ("x/../a.go") aren't
+-- cleaned. As in the comparison query, the find columns only label a
+-- group, and group tells apart groups that label alike.
+WITH r AS (
+    SELECT id, repo, label,
+           jsonb_build_object('models', meta->'models', 'mph', meta->'mph',
+                              'limits', meta->'limits', 'review', meta->'review') AS identity
+    FROM buggrit.run
+    WHERE complete AND NOT dry_run
+), reads AS (
+    SELECT run_id, call, tool, path,
+           CASE WHEN tool = 'read_file' THEN
+               coalesce(substring(result FROM '\n\[truncated at line (\d+); call read_file with start_line=\d+ to continue\]\n')::int,
+                        substring(result FROM '^[^\n]* \(lines \d+-(\d+) of \d+\)')::int)
+               - substring(result FROM '^[^\n]* \(lines (\d+)-\d+ of \d+\)')::int + 1
+           END AS lines
+    FROM (
+        SELECT run_id, call, payload->>'name' AS tool, payload->>'result' AS result,
+               regexp_replace(regexp_replace(payload->'parameters'->>'path', '^\s+|\s+$', '', 'g'), '^\./', '') AS path
+        FROM buggrit.event
+        WHERE run_id IN (SELECT id FROM r) AND kind = 'tool' AND session = 'find'
+          AND payload->>'name' IN ('read_file', 'get_diff')
+          AND NOT coalesce((payload->>'is_error')::boolean, false)
+    ) t
+    WHERE path <> ''
+), opening AS (
+    SELECT run_id, string_agg(c->>'Text', E'\n') AS text
+    FROM buggrit.event, jsonb_array_elements(payload->'message'->'Content') AS c
+    WHERE run_id IN (SELECT id FROM r) AND kind = 'message' AND session = 'find' AND call = 1
+      AND (payload->>'pos')::int = 0
+    GROUP BY run_id
+), named AS (
+    SELECT run_id, f->>'path' AS path
+    FROM buggrit.event, jsonb_array_elements(payload->'diff') AS f
+    WHERE run_id IN (SELECT id FROM r) AND kind = 'opening' AND session = 'find'
+    UNION
+    -- A whole path: no path character before it, and none after it but a
+    -- sentence's closing ".".
+    SELECT reads.run_id, reads.path FROM reads JOIN opening USING (run_id)
+    WHERE strpos(opening.text, reads.path) > 0
+      AND opening.text ~ ('(?<![[:alnum:]_./-])' || regexp_replace(reads.path, '([^[:alnum:]_/-])', '\\\1', 'g')
+                          || '(?![[:alnum:]_/-]|\.[[:alnum:]_])')
+), front AS (
+    SELECT run_id, count(*) FILTER (WHERE first_read = 1)::numeric / count(*) AS front_load
+    FROM (SELECT run_id, min(reads.call) AS first_read FROM named JOIN reads USING (run_id, path)
+          GROUP BY run_id, path) n
+    GROUP BY run_id
+), read_stats AS (
+    SELECT run_id,
+           count(*) FILTER (WHERE lines IS NOT NULL)::numeric
+               / nullif(count(DISTINCT path) FILTER (WHERE lines IS NOT NULL), 0) AS reads_per_file,
+           avg(lines) AS lines_per_read
+    FROM reads
+    GROUP BY run_id
+), calls AS (
+    SELECT run_id, count(*) AS turns,
+           avg((payload->'response'->'usage'->>'InputTokens')::int) AS ctx_per_turn
+    FROM buggrit.event
+    WHERE run_id IN (SELECT id FROM r) AND kind = 'call' AND session = 'find'
+    GROUP BY run_id
+)
+SELECT r.repo, left(md5(r.identity::text), 8) AS "group",
+       r.identity->'models'->'find'->>'model' AS find_model,
+       r.identity->'models'->'find'->>'reasoning_effort' AS effort,
+       left(r.identity->'mph'->'stages'->'find'->>'prompt_hash', 15) AS prompt,
+       left(r.identity->'mph'->'stages'->'find'->>'tools_hash', 15) AS tools,
+       left(r.identity->'mph'->>'commit', 7) AS commit, r.label,
+       count(*) AS runs,
+       round(avg(f.front_load), 2) AS front_load,
+       round(stddev_samp(f.front_load), 2) AS front_load_sd,
+       round(avg(rs.reads_per_file), 2) AS reads_per_file,
+       round(avg(rs.lines_per_read)) AS lines_per_read,
+       round(avg(c.turns), 1) AS turns,
+       round(avg(c.ctx_per_turn)) AS ctx_per_turn
+FROM r
+JOIN calls c ON c.run_id = r.id
+LEFT JOIN front f ON f.run_id = r.id
+LEFT JOIN read_stats rs ON rs.run_id = r.id
+GROUP BY r.repo, r.identity, r.label
+ORDER BY r.repo, find_model, effort, prompt, tools, commit, r.label, "group";
+```
+
+```sql
 -- Recall by identity group over benchmark runs (benchmarking.md): each
 -- run's credit for the known defects (found 1, partial ½; a person's
 -- override replaces the judge's draft) over the benchmark's defects, and
