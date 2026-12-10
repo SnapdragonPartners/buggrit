@@ -273,8 +273,10 @@ ORDER BY r.repo, find_model, effort, prompt, tools, commit, r.label, "group";
 -- changed files), the share it first reads on turn 1. The opening names
 -- the files its diff shows and any file whose whole path its text carries
 -- ("sub/a.go" doesn't name "a.go"): the changed-file and deferred lists
--- can be cut short, so a path counts only if the text shows it. A named
--- file never read isn't counted. front_load_sd is the
+-- can be cut short, so a path counts only if the text shows it. The
+-- match is textual, so it approximates what the opening carried: a space
+-- counts as a boundary, so "docs/release notes.md" names "notes.md". A
+-- named file never read isn't counted. front_load_sd is the
 -- sample sd, empty unless two of the group's runs measure front_load.
 -- reads_per_file and lines_per_read cover read_file calls that returned
 -- lines, measured from the result's "(lines a-b of n)" header and its
