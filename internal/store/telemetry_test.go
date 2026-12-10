@@ -109,7 +109,8 @@ func TestTelemetryRoundTrip(t *testing.T) {
 		// isn't a read) and a failed read of b.go, which doesn't count; then
 		// b.go, spelled " ./b.go" (50 lines, one of which quotes a
 		// truncation note), a.go again (lines 2010-2100, 91 lines), a failed
-		// read of c.go, and the deferred d.go, read only through get_diff,
+		// read of c.go, a read of empty.go that returns no lines, and the
+		// deferred d.go, read only through get_diff,
 		// on turn 2, as are e.go and g.go, which the opening doesn't name.
 		switch i {
 		case 0:
@@ -123,6 +124,7 @@ func TestTelemetryRoundTrip(t *testing.T) {
 			s.Tool(readFile(" ./b.go", "b.go (lines 1-50 of 50)\n     1| [truncated at line 2009; call read_file with start_line=2010 to continue]\n", false))
 			s.Tool(readFile("a.go", "a.go (lines 2010-2100 of 3000)\n  2010| x\n", false))
 			s.Tool(readFile("c.go", "read c.go: no such file or directory", true))
+			s.Tool(readFile("empty.go", "empty.go is empty", false))
 			s.Tool(toolloop.ToolCallEvent{
 				Call:   llms.ToolCall{ID: "d", Name: "get_diff", Parameters: json.RawMessage(`{"path": "d.go"}`)},
 				Result: toolloop.ToolResult{Content: "=== d.go\n@@ -1 +1 @@" + clockFooter},
@@ -261,11 +263,15 @@ func readFile(path, result string, isErr bool) toolloop.ToolCallEvent {
 //
 // A third copy, with no read or get_diff at all, has nothing to measure
 // for front_load, reads_per_file and lines_per_read: runs counts it, and
-// those metrics leave it out rather than count it as 0.
+// those metrics leave it out rather than count it as 0. A fourth keeps
+// only the reads that returned no lines (empty.go, and the failed reads),
+// so it has reads but none to measure: reads_per_file divides by no file
+// rather than failing, and the run is left out of it the same way.
 func checkTurnMetrics(t *testing.T, db *sql.DB, runID string) {
 	t.Helper()
 	copyRun(t, db, runID, "0d9e8f7a-6b5c-4d3e-8f21-0a1b2c3d4e5f", `payload->'parameters'->>'path' = ' ./b.go'`)
 	copyRun(t, db, runID, "1e2f3a4b-5c6d-4e7f-8a9b-0c1d2e3f4a5b", `payload->>'name' IN ('read_file', 'get_diff')`)
+	copyRun(t, db, runID, "2f3a4b5c-6d7e-4f8a-9b0c-1d2e3f4a5b6c", `(payload->>'name' = 'get_diff' OR payload->>'result' LIKE '%(lines %')`)
 	var query string
 	for _, q := range docQueries(t, strings.NewReplacer()) {
 		if strings.Contains(q, "front_load") {
@@ -305,7 +311,7 @@ func checkTurnMetrics(t *testing.T, db *sql.DB, runID string) {
 	want := map[string]string{
 		"repo": "acme/widgets", "find_model": "glm-5.3", "effort": "medium", "prompt": "sha256:aa",
 		"tools": "sha256:bb", "commit": "0123456", "label": "packing-a",
-		"runs": "3", "front_load": "0.42", "front_load_sd": "0.12", "reads_per_file": "1.75",
+		"runs": "4", "front_load": "0.42", "front_load_sd": "0.12", "reads_per_file": "1.75",
 		"lines_per_read": "880", "turns": "4.0", "ctx_per_turn": "250",
 	}
 	if len(got) != 1 {
