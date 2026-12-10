@@ -1160,12 +1160,12 @@ attempts, with waits of 20s, 40s, 80s and 160s between them, give or take
 10% jitter. Gateway outages of a minute or so happen, and losing a pass to
 one costs a whole rerun, so waiting is the cheaper way to converge (§7).
 The wait holds no slot: retry wraps the rate limit in the chain, so other
-calls and other runs keep their turns. Each stage's breaker opens after five
-failures in a row per call that `max_concurrency` lets run at once: that's
-what those calls make in their windows, so the breaker never opens while one
-of them is still retrying (an open breaker's error isn't retried, and would
-cut a window short). A call that used its whole window does open it, and
-later calls then fail fast until it lets a trial through. The pass
+calls and other runs keep their turns. Each stage has its own client and
+breaker, and makes one call at a time, so its breaker opens after five
+failures in a row, one call's attempts: it never opens while a call is still
+retrying (an open breaker's error isn't retried, and would cut the window
+short), and a call that used its whole window opens it, so the stage's later
+calls fail fast until it lets a trial through. The pass
 deadline still ends a wait, and an outage that outlasts the window or spans
 the deadline leaves the pass incomplete, as before.
 

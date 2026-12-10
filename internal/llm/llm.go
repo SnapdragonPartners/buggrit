@@ -80,14 +80,15 @@ func Retry() middleware.RetryConfig {
 	}
 }
 
-// circuit is a stage's circuit breaker. Its threshold is the failures the
-// calls running at once (at most max_concurrency) make in their retry
-// windows, so it never opens while one of them is still retrying: an open
-// breaker's error isn't retried, and would cut a window short. Only a call
-// that has used its whole window opens it, and then later calls fail fast
-// until it lets a trial through, which is the breaker's job.
-func circuit(retry middleware.RetryConfig, maxConcurrency int) middleware.CircuitConfig {
-	return middleware.CircuitConfig{FailureThreshold: retry.MaxAttempts * max(maxConcurrency, 1)}
+// circuit is a stage's circuit breaker. Each stage has its own client, and
+// a stage makes one call at a time (the finder and the verifier run side by
+// side, on separate clients), so the threshold is one call's attempts: the
+// breaker never opens while a call is still retrying (an open breaker's
+// error isn't retried, and would cut its window short), and a call that has
+// used its whole window opens it, so the stage's later calls fail fast until
+// it lets a trial through.
+func circuit(retry middleware.RetryConfig) middleware.CircuitConfig {
+	return middleware.CircuitConfig{FailureThreshold: retry.MaxAttempts}
 }
 
 // defaults are New's options before any Option applies.
@@ -167,7 +168,7 @@ func New(cfg *config.Config, opts ...Option) (*Clients, error) {
 			Limiter:  stageLim,
 			Observer: o.observer,
 			Retry:    &retry,
-			Circuit:  circuit(retry, cfg.Limits.MaxConcurrency),
+			Circuit:  circuit(retry),
 			Timeout:  m.RequestTimeout.Std(),
 		}), s, &m, o.reasoning)
 		switch s {

@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/SnapdragonPartners/maestro-llms/llms"
+	"github.com/SnapdragonPartners/maestro-llms/llms/middleware"
 	"github.com/SnapdragonPartners/maestro-llms/llms/testllm"
 
 	"github.com/SnapdragonPartners/buggrit/internal/config"
@@ -351,25 +353,27 @@ func TestRetryOutlastsAnOutage(t *testing.T) {
 	}
 }
 
-// The breaker's threshold covers the retry windows of the calls running at
-// once: with two allowed, one call using its whole window doesn't open it,
-// so the other call still gets all of its attempts.
-func TestCircuitAllowsEveryRetry(t *testing.T) {
-	cfg := parse(t, `{"version": 1, "limits": {"max_concurrency": 2},
+// A call that used its whole retry window opens its stage's breaker,
+// whatever max_concurrency is, so the stage's next call fails fast instead
+// of waiting out another window. Other stages have their own breakers.
+func TestCircuitOpensAfterOneWindow(t *testing.T) {
+	cfg := parse(t, `{"version": 1, "limits": {"max_concurrency": 4},
 	  "models": {"default": {"provider": "ollama", "model": "m"}}}`)
 	var calls atomic.Int32
-	clients, err := New(cfg, WithBase(failing(5, &calls)), fastRetry())
+	clients, err := New(cfg, WithBase(failing(10, &calls)), fastRetry())
 	if err != nil {
 		t.Fatal(err)
 	}
 	req := llms.ChatRequest{Messages: []llms.Message{llms.UserText("hi")}, MaxTokens: 16}
-	if _, err := clients.Find.Complete(context.Background(), req); err == nil {
+	if _, first := clients.Find.Complete(context.Background(), req); first == nil {
 		t.Fatal("the first call succeeded")
 	}
-	if _, err := clients.Find.Complete(context.Background(), req); err != nil {
-		t.Errorf("the second call: %v", err)
+	_, err = clients.Find.Complete(context.Background(), req)
+	if open := new(*middleware.CircuitOpenError); !errors.As(err, open) || calls.Load() != 5 {
+		t.Errorf("the second call: %v, after %d attempts in all, want the open breaker after 5", err, calls.Load())
 	}
-	if c := circuit(Retry(), 2); c.FailureThreshold != 10 {
-		t.Errorf("threshold = %d, want 10", c.FailureThreshold)
+	// The verifier's breaker is its own: its call still gets attempts.
+	if _, err := clients.Verify.Complete(context.Background(), req); err == nil || calls.Load() != 10 {
+		t.Errorf("the verifier: %v, after %d attempts in all, want 10", err, calls.Load())
 	}
 }
